@@ -206,6 +206,51 @@ def _find_linked_pr_number(gh: str, owner: str, repo: str, issue_number: int) ->
     return None
 
 
+GITHUB_DIFF_LINE_LIMIT = 20000
+
+
+def _is_too_large_diff_error(error_text: str) -> bool:
+    """Return True when gh reports that the PR diff exceeded GitHub's line limit."""
+    lowered = error_text.lower()
+    return (
+        "too_large" in lowered
+        or f"maximum number of lines ({GITHUB_DIFF_LINE_LIMIT})" in lowered
+        or "http 406" in lowered
+    )
+
+
+def _fetch_pr_file_patches(gh: str, repo_nwo: str, pr_number: int) -> str | None:
+    """Build a diff-like text from per-file patches for PRs over the diff line limit."""
+    result = subprocess.run(  # noqa: S603
+        [gh, "api", "--paginate", "--slurp", f"repos/{repo_nwo}/pulls/{pr_number}/files"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        logger.warning("Failed to fetch file list for %s#%d: %s", repo_nwo, pr_number, result.stderr.strip())
+        return None
+    try:
+        pages = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        logger.warning("Unparseable file list for %s#%d", repo_nwo, pr_number)
+        return None
+    if not pages:
+        return None
+    if isinstance(pages[0], dict):
+        pages = [pages]
+    chunks = []
+    for entry in pages:
+        for changed in entry:
+            filename = changed.get("filename", "unknown")
+            status = changed.get("status", "modified")
+            patch = changed.get("patch") or "(patch not available)"
+            additions = changed.get("additions", 0)
+            deletions = changed.get("deletions", 0)
+            chunks.append(f"diff --git a/{filename} b/{filename} ({status}, +{additions} -{deletions})\n{patch}")
+    return "\n\n".join(chunks) if chunks else None
+
+
 def fetch_pr_content(github_issue_url: str) -> str:
     """Fetch the linked PR's metadata, diff, and review comments for code review."""
     gh = _require_gh_cli()
@@ -231,14 +276,43 @@ def fetch_pr_content(github_issue_url: str) -> str:
     pr_body = pr_data.get("body", "") or ""
     pr_url = pr_data.get("html_url", "")
 
-    # Fetch PR diff
+    # Fetch PR diff (best effort: large PRs cannot be returned as one diff)
     diff_result = subprocess.run(  # noqa: S603
         [gh, "api", f"repos/{repo_nwo}/pulls/{pr_number}", "-H", "Accept: application/vnd.github.v3.diff"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    diff = diff_result.stdout
+    diff = ""
+    diff_note: str | None = None
+    if diff_result.returncode == 0:
+        diff = diff_result.stdout
+    else:
+        error_text = f"{diff_result.stderr or ''}\n{diff_result.stdout or ''}"
+        if _is_too_large_diff_error(error_text):
+            diff = _fetch_pr_file_patches(gh, repo_nwo, pr_number) or ""
+            if diff:
+                logger.warning(
+                    "PR #%d diff exceeded the %d line limit; using per-file patches",
+                    pr_number,
+                    GITHUB_DIFF_LINE_LIMIT,
+                )
+                diff_note = (
+                    f"Note: The diff for PR #{pr_number} exceeded GitHub's "
+                    f"{GITHUB_DIFF_LINE_LIMIT} line limit (HTTP 406, too_large). "
+                    "The diff below was assembled from per-file patches instead."
+                )
+            else:
+                logger.warning("PR #%d diff exceeded the limit and file patches were unavailable", pr_number)
+                diff_note = (
+                    f"Note: The diff for PR #{pr_number} could not be fetched: it exceeded GitHub's "
+                    f"{GITHUB_DIFF_LINE_LIMIT} line limit (HTTP 406, too_large), and the per-file patch "
+                    "fallback failed. The diff is omitted."
+                )
+        else:
+            detail = (diff_result.stderr or diff_result.stdout or f"exit status {diff_result.returncode}").strip()
+            logger.warning("Failed to fetch diff for PR #%d: %s", pr_number, detail)
+            diff_note = f"Note: The diff for PR #{pr_number} could not be fetched ({detail}). The diff is omitted."
 
     # Fetch PR review comments
     comments_result = subprocess.run(  # noqa: S603
@@ -254,8 +328,12 @@ def fetch_pr_content(github_issue_url: str) -> str:
 
     sections = [
         f"Pull Request #{pr_number}\nURL: {pr_url}\nTitle: {pr_title}\n\n{pr_body}",
-        f"PR Diff:\n{diff}",
     ]
+    if diff:
+        diff_section = f"{diff_note}\n\n{diff}" if diff_note else diff
+        sections.append(f"PR Diff:\n{diff_section}")
+    else:
+        sections.append(diff_note or "PR Diff:\n(diff not available)")
     if comment_texts:
         sections.append("Existing Review Comments:\n" + "\n---\n".join(comment_texts))
 

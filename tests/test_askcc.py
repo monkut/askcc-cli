@@ -1590,6 +1590,80 @@ class TestFetchPrContent:
         ):
             fetch_pr_content(self.ISSUE_URL)
 
+    def _make_too_large_responses(
+        self,
+        *,
+        files_result: subprocess.CompletedProcess,
+        comments: list[dict] | None = None,
+    ) -> list[subprocess.CompletedProcess]:
+        responses = self._make_pr_responses(review_comments=comments)
+        too_large_body = json.dumps(
+            {
+                "message": "Sorry, the diff exceeded the maximum number of lines (20000)",
+                "errors": [{"resource": "PullRequest", "field": "diff", "code": "too_large"}],
+                "status": "406",
+            }
+        )
+        responses[3] = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr=f"gh: {too_large_body} (HTTP 406)"
+        )
+        responses.insert(4, files_result)
+        return responses
+
+    def test_too_large_diff_falls_back_to_file_patches(self):
+        pages = [
+            [
+                {
+                    "filename": "big.py",
+                    "status": "modified",
+                    "additions": 25000,
+                    "deletions": 2,
+                    "patch": "@@ -1 +1 @@\n-old\n+new",
+                }
+            ]
+        ]
+        files_result = subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(pages), stderr="")
+        responses = self._make_too_large_responses(files_result=files_result)
+        with (
+            patch("askcc.functions.shutil.which", return_value="/usr/bin/gh"),
+            patch("askcc.functions.subprocess.run", side_effect=responses),
+        ):
+            content = fetch_pr_content(self.ISSUE_URL)
+
+        assert "Pull Request #10" in content
+        assert "PR Diff:" in content
+        assert "per-file patches" in content
+        assert "diff --git a/big.py b/big.py (modified, +25000 -2)" in content
+        assert "+new" in content
+
+    def test_too_large_diff_and_fallback_failure_omits_diff(self):
+        files_result = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="HTTP 502")
+        responses = self._make_too_large_responses(files_result=files_result)
+        with (
+            patch("askcc.functions.shutil.which", return_value="/usr/bin/gh"),
+            patch("askcc.functions.subprocess.run", side_effect=responses),
+        ):
+            content = fetch_pr_content(self.ISSUE_URL)
+
+        assert "Pull Request #10" in content
+        assert "Add feature" in content
+        assert "The diff is omitted." in content
+        assert "20000 line limit" in content
+
+    def test_other_diff_error_is_best_effort(self):
+        responses = self._make_pr_responses(review_comments=[{"user": {"login": "reviewer1"}, "body": "ok"}])
+        responses[3] = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="gh: HTTP 502: Bad gateway")
+        with (
+            patch("askcc.functions.shutil.which", return_value="/usr/bin/gh"),
+            patch("askcc.functions.subprocess.run", side_effect=responses),
+        ):
+            content = fetch_pr_content(self.ISSUE_URL)
+
+        assert "Pull Request #10" in content
+        assert "HTTP 502: Bad gateway" in content
+        assert "The diff is omitted." in content
+        assert "Review comment by @reviewer1" in content
+
 
 class TestLoadReviewprConfig:
     def test_load_reviewpr_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
